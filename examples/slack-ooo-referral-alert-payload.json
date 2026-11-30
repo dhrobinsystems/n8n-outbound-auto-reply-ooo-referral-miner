@@ -1,0 +1,13 @@
+{
+  "channel": "YOUR_SLACK_CHANNEL_NAME",
+  "text": ":calendar: OOO Snoozed: zzz_TEST_alex@example.invalid until 2026-12-15 (2 referral(s) mined)",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":calendar: *OOO Auto-Reply Processed*\n*Prospect:* zzz_TEST_alex@example.invalid\n*Detected Return Date:* `2026-12-14`\n*Sequence Snoozed Until:* `2026-12-15`\n*Referrals Mined:* `2`"
+      }
+    }
+  ]
+}

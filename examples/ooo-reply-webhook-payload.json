@@ -1,0 +1,29 @@
+{
+  "sender_email": "zzz_TEST_alex@example.invalid",
+  "sender_name": "Alex Rivera",
+  "subject": "Automatic reply: Out of Office",
+  "body_snippet": "Hi there, I am out of office until December 14. Please reach out to Sarah while I'm out or email sarah.ops@example.invalid for urgent items.",
+  "campaign_id": "1001",
+  "lead_id": "2002",
+  "is_ooo": true,
+  "return_date_iso": "2026-12-14",
+  "snooze_until_iso": "2026-12-15",
+  "snooze_until_unix": 1797292800,
+  "referrals_found": 2,
+  "referrals": [
+    {
+      "first_name": "Sarah",
+      "email": "sarah.ops@example.invalid",
+      "source_phrase": "direct_email_in_ooo"
+    },
+    {
+      "first_name": "Sarah",
+      "last_name": "",
+      "full_name": "Sarah",
+      "email": "sarah@example.invalid",
+      "source_phrase": "reach out to Sarah"
+    }
+  ],
+  "event_hash": "8b3f10a94e12c670",
+  "processed_at": "2026-11-30T09:54:00.000Z"
+}

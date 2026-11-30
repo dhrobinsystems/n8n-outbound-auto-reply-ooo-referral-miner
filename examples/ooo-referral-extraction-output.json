@@ -1,0 +1,14 @@
+{
+  "inputs": [
+    {
+      "idProperty": "email",
+      "id": "zzz_TEST_alex@example.invalid",
+      "properties": {
+        "ooo_status": "OOO_SNOOZED",
+        "ooo_return_date": "2026-12-14",
+        "ooo_snooze_until": "2026-12-15",
+        "ooo_last_event_hash": "8b3f10a94e12c670"
+      }
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "properties": {
+    "email": "sarah.ops@example.invalid",
+    "firstname": "Sarah",
+    "lastname": "",
+    "referred_by_email": "zzz_TEST_alex@example.invalid",
+    "referral_context": "OOO alternate contact (direct_email_in_ooo); original contact out until 2026-12-14"
+  }
+}
