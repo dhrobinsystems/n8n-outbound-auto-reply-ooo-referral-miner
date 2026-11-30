@@ -55,6 +55,8 @@ Cold outbound sequences waste prospects and burn sender reputation when automate
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Execution Flow
 
 ```text
