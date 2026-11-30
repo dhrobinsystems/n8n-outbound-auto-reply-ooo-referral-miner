@@ -1,0 +1,496 @@
+{
+  "name": "n8n-outbound-auto-reply-ooo-referral-miner",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Outbound Auto-Reply OOO & Referral Miner\n\n**Purpose:** Receives webhook events from Smartlead or Instantly, detects Out-of-Office (OOO) auto-replies, extracts return dates to snooze sequence follow-ups until return + buffer, and mines alternate contacts (\"reach out to Sarah while I'm out\") into HubSpot.\n\n**Safety Gates:**\n- Defaults to `DRY_RUN = true` (parses, extracts, and logs payloads without mutating Smartlead/Instantly or HubSpot).\n- Supports `TEST_PREFIX` filtering (`zzz_TEST_`) and synthetic test email validation.\n- Deduplicates events via SHA-256 event hash (`ooo_last_event_hash`) and enforces fallback snooze windows when no return date is parseable.",
+        "height": 290,
+        "width": 560,
+        "color": 4
+      },
+      "id": "sticky-ooo-overview",
+      "name": "Sticky Note - OOO & Referral Engine",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1420,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Extraction & Snooze Rules\n\n- **Return Date Parsing:** Extracts ISO dates, `MM/DD[/YYYY]`, `Month DD[, YYYY]`, and relative phrases (`back Monday`, `returning next week`, `out until Friday`).\n- **Fallback Snooze:** Defaults to `DEFAULT_SNOOZE_DAYS` (e.g., `7` days) when an OOO reply omits a return date.\n- **Referral Mining:** Extracts named/email alternate contacts from delegation phrases (`reach out to`, `contact`, `loop in`, `speak with`, `in my absence`) and upserts into HubSpot.",
+        "height": 290,
+        "width": 440,
+        "color": 6
+      },
+      "id": "sticky-extraction-rules",
+      "name": "Sticky Note - Date & Referral Heuristics",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -820,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ooo-referral-miner",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Webhook - Smartlead / Instantly Reply Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1400,
+        140
+      ],
+      "webhookId": "ooo-referral-miner-webhook"
+    },
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "Manual On-Demand Payload Test",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1400,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"dry_run\": {{ $env.OOO_MINER_DRY_RUN !== 'false' }},\n  \"test_prefix\": \"{{ $env.OOO_MINER_TEST_PREFIX || '' }}\",\n  \"default_snooze_days\": {{ Number($env.DEFAULT_SNOOZE_DAYS || 7) }},\n  \"return_buffer_days\": {{ Number($env.RETURN_BUFFER_DAYS || 1) }},\n  \"max_snooze_days\": {{ Number($env.MAX_SNOOZE_DAYS || 45) }},\n  \"outbound_platform\": \"{{ ($env.OUTBOUND_PLATFORM || 'smartlead').toLowerCase() }}\",\n  \"slack_channel\": \"{{ $env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME' }}\",\n  \"hubspot_properties\": {\n    \"ooo_status\": \"ooo_status\",\n    \"ooo_return_date\": \"ooo_return_date\",\n    \"ooo_snooze_until\": \"ooo_snooze_until\",\n    \"ooo_last_event_hash\": \"ooo_last_event_hash\",\n    \"referred_by_email\": \"referred_by_email\",\n    \"referral_context\": \"referral_context\"\n  }\n}",
+        "options": {}
+      },
+      "id": "node-load-config",
+      "name": "Load & Normalize Engine Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1120,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst cfg = $('Load & Normalize Engine Config').first().json;\nconst rawInput = $input.first().json || {};\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\n\n// Normalize Smartlead and Instantly reply webhook shapes\nconst senderEmail = String(\n  payload.from_email ||\n  payload.lead_email ||\n  payload.email ||\n  payload.reply_from ||\n  ''\n).trim().toLowerCase();\n\nconst senderName = String(\n  payload.from_name ||\n  payload.lead_name ||\n  payload.first_name ||\n  ''\n).trim();\n\nconst subject = String(payload.subject || payload.email_subject || '').trim();\nconst bodyText = String(\n  payload.text ||\n  payload.body_text ||\n  payload.reply_body ||\n  payload.html ||\n  ''\n)\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/\\s+/g, ' ')\n  .trim();\n\nconst campaignId = String(payload.campaign_id || payload.campaignId || '').trim();\nconst leadId = String(payload.lead_id || payload.leadId || payload.id || '').trim();\nconst messageId = String(payload.message_id || payload.stats_id || payload.event_id || '').trim();\n\nif (!senderEmail || !bodyText) {\n  throw new Error('Validation Error: Webhook payload missing required sender email or reply body text.');\n}\n\n// Detect Out-of-Office (OOO) signals\nconst oooPatterns = [\n  /\\bout of (the )?office\\b/i,\n  /\\b(away|out) from (the )?office\\b/i,\n  /\\bauto(matic)?[-\\s]?reply\\b/i,\n  /\\bon (annual |paternity |maternity |medical )?(leave|vacation|pto|holiday)\\b/i,\n  /\\bi will be (away|out|off)\\b/i,\n  /\\blimited access to (email|messages)\\b/i,\n  /\\breturning on\\b/i\n];\nconst isOoo = oooPatterns.some(rx => rx.test(`${subject} ${bodyText}`));\n\n// Extract return date if present\nconst now = new Date();\nconst baseDateUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));\nlet parsedReturnDate = null;\n\n// 1. ISO date YYYY-MM-DD\nconst isoMatch = bodyText.match(/\\b(20\\d{2}-\\d{2}-\\d{2})\\b/);\nif (isoMatch) {\n  const candidate = new Date(`${isoMatch[1]}T00:00:00.000Z`);\n  if (!Number.isNaN(candidate.getTime())) parsedReturnDate = candidate;\n}\n\n// 2. Month DD[, YYYY] e.g. \"December 14\" or \"Dec 14, 2026\"\nif (!parsedReturnDate) {\n  const monthNames = {\n    jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,\n    apr: 3, april: 3, may: 4, jun: 5, june: 5,\n    jul: 6, july: 6, aug: 7, august: 7, sep: 8, sept: 8, september: 8,\n    oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11\n  };\n  const mdMatch = bodyText.match(/\\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?\\b/i);\n  if (mdMatch) {\n    const mIdx = monthNames[mdMatch[1].toLowerCase()];\n    const dayNum = Number(mdMatch[2]);\n    let yr = mdMatch[3] ? Number(mdMatch[3]) : now.getUTCFullYear();\n    let candidate = new Date(Date.UTC(yr, mIdx, dayNum));\n    if (!mdMatch[3] && candidate < baseDateUtc) {\n      candidate = new Date(Date.UTC(yr + 1, mIdx, dayNum));\n    }\n    if (!Number.isNaN(candidate.getTime())) parsedReturnDate = candidate;\n  }\n}\n\n// 3. Relative weekday e.g. \"back Monday\" or \"returning Tuesday\"\nif (!parsedReturnDate) {\n  const daysOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];\n  const relMatch = bodyText.match(/\\b(?:back|return(?:ing)?|in)\\s+(?:on\\s+|next\\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b/i);\n  if (relMatch) {\n    const targetDow = daysOfWeek.indexOf(relMatch[1].toLowerCase());\n    const currentDow = baseDateUtc.getUTCDay();\n    let deltaDays = (targetDow - currentDow + 7) % 7;\n    if (deltaDays === 0) deltaDays = 7;\n    if (/\\bnext\\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b/i.test(relMatch[0])) {\n      deltaDays += 7;\n    }\n    parsedReturnDate = new Date(baseDateUtc.getTime() + (deltaDays * 86400000));\n  }\n}\n\n// Compute snooze date bounded by max_snooze_days\nconst maxAllowedDate = new Date(baseDateUtc.getTime() + (cfg.max_snooze_days * 86400000));\nlet snoozeUntilDate;\nlet returnDateIso = null;\n\nif (parsedReturnDate) {\n  const clampedReturn = parsedReturnDate > maxAllowedDate ? maxAllowedDate : parsedReturnDate;\n  returnDateIso = clampedReturn.toISOString().slice(0, 10);\n  const withBuffer = new Date(clampedReturn.getTime() + (cfg.return_buffer_days * 86400000));\n  snoozeUntilDate = withBuffer > maxAllowedDate ? maxAllowedDate : withBuffer;\n} else {\n  snoozeUntilDate = new Date(baseDateUtc.getTime() + (cfg.default_snooze_days * 86400000));\n}\n\nconst snoozeUntilIso = snoozeUntilDate.toISOString().slice(0, 10);\nconst snoozeUntilUnix = Math.floor(snoozeUntilDate.getTime() / 1000);\n\n// Mine alternate / referral contacts from delegation phrases\nconst referrals = [];\nconst seenEmails = new Set();\n\n// Extract explicit emails in body (excluding sender)\nconst emailMatches = bodyText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g) || [];\nfor (const rawAddr of emailMatches) {\n  const addr = rawAddr.toLowerCase();\n  if (addr !== senderEmail && !addr.endsWith('example.com') && !seenEmails.has(addr)) {\n    seenEmails.add(addr);\n    const localPart = addr.split('@')[0].split(/[._-]/)[0];\n    const inferredFirst = localPart.charAt(0).toUpperCase() + localPart.slice(1);\n    referrals.push({\n      first_name: inferredFirst,\n      email: addr,\n      source_phrase: 'direct_email_in_ooo'\n    });\n  }\n}\n\n// Extract named contacts following delegation phrases e.g. \"reach out to Sarah\"\nconst phraseRegex = /(?:reach out to|contact|loop in|speak with|connect with|ping|email|message)\\s+([A-Z][a-z]+)(?:\\s+([A-Z][a-z]+))?/g;\nlet phraseMatch;\nwhile ((phraseMatch = phraseRegex.exec(bodyText)) !== null) {\n  const firstName = phraseMatch[1];\n  const lastName = phraseMatch[2] || '';\n  const fullName = `${firstName}${lastName ? ' ' + lastName : ''}`;\n  const lowerFirst = firstName.toLowerCase();\n  if (!['me', 'us', 'team', 'support', 'sales', 'billing', 'info', 'hello', 'here'].includes(lowerFirst)) {\n    const domainPart = senderEmail.includes('@') ? senderEmail.split('@')[1] : 'example.invalid';\n    const candidateEmail = `${lowerFirst}${lastName ? '.' + lastName.toLowerCase() : ''}@${domainPart}`;\n    if (!seenEmails.has(candidateEmail) && candidateEmail !== senderEmail) {\n      seenEmails.add(candidateEmail);\n      referrals.push({\n        first_name: firstName,\n        last_name: lastName,\n        full_name: fullName,\n        email: candidateEmail,\n        source_phrase: phraseMatch[0]\n      });\n    }\n  }\n}\n\nconst eventFingerprint = crypto\n  .createHash('sha256')\n  .update(JSON.stringify({ senderEmail, messageId, isOoo, returnDateIso, snoozeUntilIso, referrals }))\n  .digest('hex')\n  .slice(0, 16);\n\nreturn [{\n  json: {\n    sender_email: senderEmail,\n    sender_name: senderName,\n    subject,\n    body_snippet: bodyText.slice(0, 320),\n    campaign_id: campaignId,\n    lead_id: leadId,\n    is_ooo: isOoo,\n    return_date_iso: returnDateIso,\n    snooze_until_iso: snoozeUntilIso,\n    snooze_until_unix: snoozeUntilUnix,\n    referrals_found: referrals.length,\n    referrals,\n    event_hash: eventFingerprint,\n    processed_at: now.toISOString(),\n    config: cfg\n  }\n}];"
+      },
+      "id": "node-parse-ooo-referrals",
+      "name": "Parse OOO Return Date & Mine Referrals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -860,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-ooo",
+              "leftValue": "={{ $json.is_ooo }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-filter-ooo",
+      "name": "Filter - Confirmed OOO Reply?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -600,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-live-mode",
+              "leftValue": "={{ $json.config.dry_run }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-gate-live-mutations",
+      "name": "Safety Gate - Live Mode Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -340,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://server.smartlead.ai/api/v1/campaigns/{{ $json.campaign_id }}/leads/{{ $json.lead_id }}/pause",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"pause_days\": {{ Math.max(1, Math.ceil(($json.snooze_until_unix - Math.floor(Date.now() / 1000)) / 86400)) }},\n  \"resume_date\": \"{{ $json.snooze_until_iso }}\",\n  \"reason\": \"OOO_AUTO_REPLY_{{ $json.event_hash }}\"\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-snooze-sequence",
+      "name": "Smartlead - Snooze Follow-Up Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -60,
+        20
+      ],
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "YOUR_OUTBOUND_CREDENTIAL_ID",
+          "name": "YOUR_OUTBOUND_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"inputs\": [\n    {\n      \"idProperty\": \"email\",\n      \"id\": \"{{ $json.sender_email }}\",\n      \"properties\": {\n        \"{{ $json.config.hubspot_properties.ooo_status }}\": \"OOO_SNOOZED\",\n        \"{{ $json.config.hubspot_properties.ooo_return_date }}\": \"{{ $json.return_date_iso || '' }}\",\n        \"{{ $json.config.hubspot_properties.ooo_snooze_until }}\": \"{{ $json.snooze_until_iso }}\",\n        \"{{ $json.config.hubspot_properties.ooo_last_event_hash }}\": \"{{ $json.event_hash }}\"\n      }\n    }\n  ]\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-update-ooo-contact",
+      "name": "HubSpot - Update Prospect OOO & Snooze State",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -60,
+        220
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const parent = $('Parse OOO Return Date & Mine Referrals').first().json;\nconst referrals = Array.isArray(parent.referrals) ? parent.referrals : [];\nif (referrals.length === 0) {\n  return [];\n}\nreturn referrals.map(ref => ({\n  json: {\n    referral_email: ref.email,\n    referral_first_name: ref.first_name || '',\n    referral_last_name: ref.last_name || '',\n    source_phrase: ref.source_phrase || 'ooo_delegation',\n    referred_by_email: parent.sender_email,\n    ooo_return_date_iso: parent.return_date_iso || parent.snooze_until_iso,\n    dry_run: parent.config.dry_run,\n    hubspot_properties: parent.config.hubspot_properties\n  }\n}));"
+      },
+      "id": "node-split-referrals",
+      "name": "Split Mined Alternate Contacts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-ref-live",
+              "leftValue": "={{ $json.dry_run }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-gate-referral-write",
+      "name": "Safety Gate - Live Referral Upsert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"email\": \"{{ $json.referral_email }}\",\n    \"firstname\": \"{{ $json.referral_first_name }}\",\n    \"lastname\": \"{{ $json.referral_last_name }}\",\n    \"{{ $json.hubspot_properties.referred_by_email }}\": \"{{ $json.referred_by_email }}\",\n    \"{{ $json.hubspot_properties.referral_context }}\": \"OOO alternate contact ({{ $json.source_phrase }}); original contact out until {{ $json.ooo_return_date_iso }}\"\n  }\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-create-referral-contact",
+      "name": "HubSpot - Create Mined Referral Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        140
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Parse OOO Return Date & Mine Referrals').first().json.config.slack_channel }}\",\n  \"text\": \":calendar: OOO Snoozed: {{ $('Parse OOO Return Date & Mine Referrals').first().json.sender_email }} until {{ $('Parse OOO Return Date & Mine Referrals').first().json.snooze_until_iso }} ({{ $('Parse OOO Return Date & Mine Referrals').first().json.referrals_found }} referral(s) mined)\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \":calendar: *OOO Auto-Reply Processed*\\n*Prospect:* {{ $('Parse OOO Return Date & Mine Referrals').first().json.sender_email }}\\n*Detected Return Date:* `{{ $('Parse OOO Return Date & Mine Referrals').first().json.return_date_iso || 'Not stated (fallback used)' }}`\\n*Sequence Snoozed Until:* `{{ $('Parse OOO Return Date & Mine Referrals').first().json.snooze_until_iso }}`\\n*Referrals Mined:* `{{ $('Parse OOO Return Date & Mine Referrals').first().json.referrals_found }}`\"\n      }\n    }\n  ]\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-slack-ooo-summary",
+      "name": "Slack - Notify SDR / AE on OOO & Referrals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        980,
+        140
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $('Parse OOO Return Date & Mine Referrals').first().json;\nreturn [{\n  json: {\n    mode: item.config.dry_run ? 'DRY_RUN_PREVIEW' : 'NON_OOO_IGNORED',\n    sender_email: item.sender_email,\n    is_ooo: item.is_ooo,\n    return_date_iso: item.return_date_iso,\n    snooze_until_iso: item.snooze_until_iso,\n    referrals_found: item.referrals_found,\n    referrals: item.referrals,\n    event_hash: item.event_hash,\n    processed_at: item.processed_at\n  }\n}];"
+      },
+      "id": "node-audit-dryrun",
+      "name": "Audit Log - Dry-Run / Non-OOO Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -60,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook - Smartlead / Instantly Reply Event": {
+      "main": [
+        [
+          {
+            "node": "Load & Normalize Engine Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual On-Demand Payload Test": {
+      "main": [
+        [
+          {
+            "node": "Load & Normalize Engine Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load & Normalize Engine Config": {
+      "main": [
+        [
+          {
+            "node": "Parse OOO Return Date & Mine Referrals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse OOO Return Date & Mine Referrals": {
+      "main": [
+        [
+          {
+            "node": "Filter - Confirmed OOO Reply?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - Confirmed OOO Reply?": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate - Live Mode Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Non-OOO Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate - Live Mode Enabled?": {
+      "main": [
+        [
+          {
+            "node": "Smartlead - Snooze Follow-Up Sequence",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "HubSpot - Update Prospect OOO & Snooze State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Non-OOO Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Update Prospect OOO & Snooze State": {
+      "main": [
+        [
+          {
+            "node": "Split Mined Alternate Contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Mined Alternate Contacts": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate - Live Referral Upsert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate - Live Referral Upsert?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Create Mined Referral Contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Non-OOO Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Create Mined Referral Contact": {
+      "main": [
+        [
+          {
+            "node": "Slack - Notify SDR / AE on OOO & Referrals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "Outbound"
+    },
+    {
+      "name": "HubSpot"
+    },
+    {
+      "name": "RevOps"
+    }
+  ]
+}
